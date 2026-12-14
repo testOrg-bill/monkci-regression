@@ -24,12 +24,10 @@ concurrency:
 
 jobs:
   benchmark:
-    name: Benchmark ${{ matrix.label }}
+    name: Benchmark
     strategy:
       fail-fast: false
-      matrix:
-        label: [monkci-t2a, monkci-c4a]
-    runs-on: [self-hosted, linux, ARM64, "${{ matrix.label }}"]
+    runs-on: monkci-ubuntu-24.04-arm-2
     timeout-minutes: 60
     env:
       BENCHMARK_LABEL: ${{ matrix.label }}
