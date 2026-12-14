@@ -1,4 +1,4 @@
-name: Benchmark GCP ARM64 runners
+name: Benchmark Monk CI ARM64 runner
 
 on:
   workflow_dispatch:
@@ -19,33 +19,49 @@ on:
 permissions: {}
 
 concurrency:
-  group: gcp-arm64-benchmarks
+  group: monkci-arm64-benchmark
   cancel-in-progress: false
 
 jobs:
   benchmark:
-    name: Benchmark
-    strategy:
-      fail-fast: false
+    name: Benchmark Ubuntu 24.04 ARM64 (2 vCPU)
     runs-on: monkci-ubuntu-24.04-arm-2
     timeout-minutes: 60
+
     env:
-      BENCHMARK_LABEL: ${{ matrix.label }}
+      BENCHMARK_LABEL: monkci-ubuntu-24.04-arm-2
       BENCHMARK_SECONDS: ${{ inputs.seconds }}
       BENCHMARK_DISK_GIB: ${{ inputs.disk_gib }}
       BENCHMARK_DISK_DIRECTORY: ${{ inputs.disk_directory }}
       LC_ALL: C
+
     steps:
-      - name: Check host and inputs
+      - name: Verify runner and inputs
         shell: bash
+        env:
+          ACTIONS_RUNNER_ARCH: ${{ runner.arch }}
         run: |
-          [[ "$(uname -m)" == "aarch64" ]]
-          [[ "$BENCHMARK_SECONDS" =~ ^[1-9][0-9]{0,2}$ ]] &&
-            (( BENCHMARK_SECONDS >= 10 && BENCHMARK_SECONDS <= 120 )) ||
-            { echo "::error::seconds must be an integer between 10 and 120"; exit 1; }
-          [[ "$BENCHMARK_DISK_GIB" =~ ^[1-9][0-9]?$ ]] &&
-            (( BENCHMARK_DISK_GIB <= 32 )) ||
-            { echo "::error::disk_gib must be an integer between 1 and 32"; exit 1; }
+          machine=$(uname -m)
+          cpus=$(nproc)
+          echo "Runner: $RUNNER_NAME | GitHub arch: $ACTIONS_RUNNER_ARCH | Linux arch: $machine | Logical CPUs: $cpus"
+
+          if [[ "$ACTIONS_RUNNER_ARCH" != ARM64 || "$machine" != aarch64 || "$cpus" != 2 ]]; then
+            echo "::error::Expected a native ARM64 runner with 2 vCPUs"
+            exit 1
+          fi
+
+          if ! [[ "$BENCHMARK_SECONDS" =~ ^[1-9][0-9]{0,2}$ ]] ||
+             (( BENCHMARK_SECONDS < 10 || BENCHMARK_SECONDS > 120 )); then
+            echo "::error::seconds must be an integer between 10 and 120"
+            exit 1
+          fi
+
+          if ! [[ "$BENCHMARK_DISK_GIB" =~ ^[1-9][0-9]?$ ]] ||
+             (( BENCHMARK_DISK_GIB > 32 )); then
+            echo "::error::disk_gib must be an integer between 1 and 32"
+            exit 1
+          fi
+
           output_dir=$(mktemp -d -- "$RUNNER_TEMP/arm-bench-report.XXXXXXXX")
           echo "BENCHMARK_OUTPUT=$output_dir" >> "$GITHUB_ENV"
 
@@ -54,10 +70,12 @@ jobs:
         run: |
           packages=()
           for package in fio sysbench sysstat python3; do
-            if ! dpkg-query -W -f='${Status}\n' "$package" 2>/dev/null | grep -qx 'install ok installed'; then
+            if ! dpkg-query -W -f='${Status}\n' "$package" 2>/dev/null |
+                 grep -qx 'install ok installed'; then
               packages+=("$package")
             fi
           done
+
           if (( ${#packages[@]} )); then
             sudo -n apt-get update
             sudo -n apt-get install -y --no-install-recommends "${packages[@]}"
@@ -67,13 +85,17 @@ jobs:
         shell: bash
         run: |
           disk_directory=${BENCHMARK_DISK_DIRECTORY:-$RUNNER_TEMP}
-          [[ "$disk_directory" == /* && -d "$disk_directory" && -w "$disk_directory" ]] ||
-            { echo "::error::disk_directory must be an existing writable absolute path"; exit 1; }
+          if ! [[ "$disk_directory" == /* && -d "$disk_directory" && -w "$disk_directory" ]]; then
+            echo "::error::disk_directory must be an existing writable absolute path"
+            exit 1
+          fi
 
           available=$(df -B1 --output=avail -- "$disk_directory" | tail -1)
           required=$(( (BENCHMARK_DISK_GIB + 2) * 1024 * 1024 * 1024 ))
-          (( available >= required )) ||
-            { echo "::error::The target filesystem needs disk_gib plus 2 GiB free"; exit 1; }
+          if (( available < required )); then
+            echo "::error::The target filesystem needs disk_gib plus 2 GiB free"
+            exit 1
+          fi
 
           scratch=$(mktemp -d -- "$disk_directory/arm-fio.XXXXXXXX")
           monitors=()
@@ -109,29 +131,33 @@ jobs:
           mpstat -P ALL 2 > "$BENCHMARK_OUTPUT/mpstat.txt" &
           monitors+=("$!")
 
-          cpu() {
+          cpu_test() {
             local name=$1 threads=$2
             sysbench cpu --threads="$threads" --time="$BENCHMARK_SECONDS" --events=0 \
               --cpu-max-prime=20000 run | tee "$BENCHMARK_OUTPUT/sysbench-$name.txt"
           }
-          memory() {
+
+          memory_test() {
             local name=$1 operation=$2 threads=$3
             sysbench memory --threads="$threads" --time="$BENCHMARK_SECONDS" --events=0 \
               --memory-total-size=0 --memory-block-size=1M --memory-scope=local \
               --memory-oper="$operation" run | tee "$BENCHMARK_OUTPUT/sysbench-$name.txt"
           }
-          cpu cpu-single 1
-          cpu cpu-all "$cpus"
-          memory mem-read-single read 1
-          memory mem-write-single write 1
-          memory mem-read-all read "$cpus"
-          memory mem-write-all write "$cpus"
+
+          cpu_test cpu-single 1
+          cpu_test cpu-all "$cpus"
+          memory_test mem-read-single read 1
+          memory_test mem-write-single write 1
+          memory_test mem-read-all read "$cpus"
+          memory_test mem-write-all write "$cpus"
 
           file="$scratch/benchmark.bin"
-          fio_base=(--filename="$file" --size="${BENCHMARK_DISK_GIB}G" --numjobs=1
-                    --group_reporting=1 --eta=never --output-format=json)
+          fio_base=(
+            --filename="$file" --size="${BENCHMARK_DISK_GIB}G" --numjobs=1
+            --group_reporting=1 --eta=never --output-format=json
+          )
 
-          # Write the entire file first so reads do not measure unwritten extents.
+          # Initialize the entire file before measuring reads.
           /usr/bin/fio "${fio_base[@]}" --name=prepare --rw=write --bs=1m \
             --ioengine=libaio --iodepth=16 --direct=1 --end_fsync=1 \
             --output="$BENCHMARK_OUTPUT/prepare.json"
@@ -144,15 +170,22 @@ jobs:
               --percentile_list=50:95:99:99.9 --lat_percentiles=1 \
               --output="$BENCHMARK_OUTPUT/fio-$name.json" "$@"
           }
+
           direct=(--direct=1 --ioengine=libaio)
           fio_test seq-read "${direct[@]}" --rw=read --bs=1m --iodepth=16
           fio_test seq-write "${direct[@]}" --rw=write --bs=1m --iodepth=16
+
           for depth in 1 32; do
-            fio_test "rand-read-qd$depth" "${direct[@]}" --rw=randread --bs=4k --iodepth="$depth"
-            fio_test "rand-write-qd$depth" "${direct[@]}" --rw=randwrite --bs=4k --iodepth="$depth"
+            fio_test "rand-read-qd$depth" "${direct[@]}" \
+              --rw=randread --bs=4k --iodepth="$depth"
+            fio_test "rand-write-qd$depth" "${direct[@]}" \
+              --rw=randwrite --bs=4k --iodepth="$depth"
           done
-          fio_test mixed-70r30w "${direct[@]}" --rw=randrw --rwmixread=70 --bs=4k --iodepth=32
-          fio_test fsync-write --ioengine=psync --direct=0 --rw=randwrite --bs=4k --iodepth=1 --fsync=1
+
+          fio_test mixed-70r30w "${direct[@]}" \
+            --rw=randrw --rwmixread=70 --bs=4k --iodepth=32
+          fio_test fsync-write --ioengine=psync --direct=0 \
+            --rw=randwrite --bs=4k --iodepth=1 --fsync=1
 
       - name: Summarize measurements
         if: ${{ !cancelled() && env.BENCHMARK_OUTPUT != '' }}
@@ -167,29 +200,33 @@ jobs:
           root = Path(os.environ["BENCHMARK_OUTPUT"])
           print(f'## {os.environ["BENCHMARK_LABEL"]}')
           print(f'\n{os.environ["BENCHMARK_SECONDS"]} s per test, '
-                f'{os.environ["BENCHMARK_DISK_GIB"]} GiB fio file. '
-                'Compare host.txt across reports to verify the VM and filesystem settings.\n')
+                f'{os.environ["BENCHMARK_DISK_GIB"]} GiB fio file.\n')
           print('| CPU and memory test | Score | Unit |')
           print('|---|---:|---|')
+
           for report in sorted(root.glob("sysbench-*.txt")):
               raw = report.read_text()
               cpu = re.search(r"events per second:\s+([\d.]+)", raw)
               memory = re.search(r"\(([\d.]+) MiB/sec\)", raw)
+              name = report.stem.removeprefix("sysbench-")
               if cpu:
-                  print(f'| {report.stem[9:]} | {cpu[1]} | events/s |')
+                  print(f'| {name} | {cpu[1]} | events/s |')
               elif memory:
-                  print(f'| {report.stem[9:]} | {memory[1]} | MiB/s |')
+                  print(f'| {name} | {memory[1]} | MiB/s |')
 
-          print('\nSysbench memory uses per-thread buffers. Its scores include CPU-cache effects '
-                'and should not be treated as DRAM bandwidth.\n')
+          print('\nSysbench memory scores include CPU-cache effects.\n')
           print('| Disk test | Operation | IOPS | MiB/s | P50 ms | P95 ms | P99 ms | P99.9 ms |')
           print('|---|---|---:|---:|---:|---:|---:|---:|')
 
-          def percentile(stats, target):
-              for value, nanoseconds in stats.get("percentile", {}).items():
-                  if float(value) == target:
-                      return f"{nanoseconds / 1e6:.3f}"
-              return "—"
+          def latency_columns(stats):
+              values = {
+                  float(p): ns / 1e6
+                  for p, ns in stats.get("lat_ns", {}).get("percentile", {}).items()
+              }
+              return " | ".join(
+                  f"{values[p]:.3f}" if p in values else "—"
+                  for p in (50, 95, 99, 99.9)
+              )
 
           errors = []
           for report in sorted(root.glob("fio-*.json")):
@@ -198,24 +235,22 @@ jobs:
               except (ValueError, KeyError):
                   errors.append(f"{report.name} has no readable fio results.")
                   continue
+
               for job in jobs:
+                  name = job["jobname"]
                   if job["error"]:
-                      errors.append(f'{job["jobname"]} returned fio error {job["error"]}.')
+                      errors.append(f'{name} returned fio error {job["error"]}.')
                       continue
+
                   for operation in ("read", "write", "sync"):
                       stats = job.get(operation, {})
-                      if operation == "sync":
-                          if not stats.get("total_ios"):
-                              continue
-                          latency = stats.get("lat_ns", {})
-                          rate = "| — | —"
-                      else:
-                          if not stats.get("total_ios"):
-                              continue
-                          latency = stats.get("lat_ns", {})
-                          rate = f'| {stats["iops"]:.1f} | {stats["bw_bytes"] / 2**20:.2f}'
-                      values = " | ".join(percentile(latency, p) for p in (50, 95, 99, 99.9))
-                      print(f'| {job["jobname"]} | {operation} {rate} | {values} |')
+                      if not stats.get("total_ios"):
+                          continue
+                      rates = "— | —" if operation == "sync" else (
+                          f'{stats["iops"]:.1f} | {stats["bw_bytes"] / 2**20:.2f}'
+                      )
+                      print(f'| {name} | {operation} | {rates} | {latency_columns(stats)} |')
+
           for error in errors:
               print(f'\n- {error}')
           if errors:
@@ -226,7 +261,7 @@ jobs:
         if: ${{ always() && env.BENCHMARK_OUTPUT != '' }}
         uses: actions/upload-artifact@v4
         with:
-          name: arm-benchmark-${{ matrix.label }}-${{ github.run_attempt }}
+          name: arm-benchmark-${{ env.BENCHMARK_LABEL }}-${{ github.run_attempt }}
           path: ${{ env.BENCHMARK_OUTPUT }}
           if-no-files-found: warn
           retention-days: 14
