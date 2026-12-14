@@ -1,4 +1,4 @@
-name: Benchmark Monk CI ARM64 runner
+name: Benchmark Monk CI ARM64 runners
 
 on:
   workflow_dispatch:
@@ -24,12 +24,17 @@ concurrency:
 
 jobs:
   benchmark:
-    name: Benchmark Ubuntu 24.04 ARM64 (2 vCPU)
-    runs-on: monkci-ubuntu-24.04-arm-2
+    name: Benchmark Ubuntu 24.04 ARM64 (${{ matrix.vcpu }} vCPU)
+    strategy:
+      fail-fast: false
+      matrix:
+        vcpu: [2, 4, 8, 16, 32]
+
+    runs-on: monkci-ubuntu-24.04-arm-${{ matrix.vcpu }}
     timeout-minutes: 60
 
     env:
-      BENCHMARK_LABEL: monkci-ubuntu-24.04-arm-2
+      BENCHMARK_LABEL: monkci-ubuntu-24.04-arm-${{ matrix.vcpu }}
       BENCHMARK_SECONDS: ${{ inputs.seconds }}
       BENCHMARK_DISK_GIB: ${{ inputs.disk_gib }}
       BENCHMARK_DISK_DIRECTORY: ${{ inputs.disk_directory }}
@@ -40,13 +45,14 @@ jobs:
         shell: bash
         env:
           ACTIONS_RUNNER_ARCH: ${{ runner.arch }}
+          EXPECTED_VCPUS: ${{ matrix.vcpu }}
         run: |
           machine=$(uname -m)
           cpus=$(nproc)
           echo "Runner: $RUNNER_NAME | GitHub arch: $ACTIONS_RUNNER_ARCH | Linux arch: $machine | Logical CPUs: $cpus"
 
-          if [[ "$ACTIONS_RUNNER_ARCH" != ARM64 || "$machine" != aarch64 || "$cpus" != 2 ]]; then
-            echo "::error::Expected a native ARM64 runner with 2 vCPUs"
+          if [[ "$ACTIONS_RUNNER_ARCH" != ARM64 || "$machine" != aarch64 || "$cpus" != "$EXPECTED_VCPUS" ]]; then
+            echo "::error::Expected native ARM64 with $EXPECTED_VCPUS vCPUs, got $ACTIONS_RUNNER_ARCH / $machine with $cpus vCPUs"
             exit 1
           fi
 
@@ -246,6 +252,7 @@ jobs:
                       stats = job.get(operation, {})
                       if not stats.get("total_ios"):
                           continue
+
                       rates = "— | —" if operation == "sync" else (
                           f'{stats["iops"]:.1f} | {stats["bw_bytes"] / 2**20:.2f}'
                       )
