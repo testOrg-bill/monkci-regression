@@ -1,0 +1,234 @@
+name: Benchmark GCP ARM64 runners
+
+on:
+  workflow_dispatch:
+    inputs:
+      seconds:
+        description: Measured seconds per CPU, memory, or disk test (10–120)
+        type: number
+        default: 30
+      disk_gib:
+        description: Size of the disposable fio file in GiB (1–32)
+        type: number
+        default: 8
+      disk_directory:
+        description: Existing writable directory on the disk to test (blank uses runner temp)
+        type: string
+        default: ''
+
+permissions: {}
+
+concurrency:
+  group: gcp-arm64-benchmarks
+  cancel-in-progress: false
+
+jobs:
+  benchmark:
+    name: Benchmark ${{ matrix.label }}
+    strategy:
+      fail-fast: false
+      matrix:
+        label: [monkci-t2a, monkci-c4a]
+    runs-on: [self-hosted, linux, ARM64, "${{ matrix.label }}"]
+    timeout-minutes: 60
+    env:
+      BENCHMARK_LABEL: ${{ matrix.label }}
+      BENCHMARK_SECONDS: ${{ inputs.seconds }}
+      BENCHMARK_DISK_GIB: ${{ inputs.disk_gib }}
+      BENCHMARK_DISK_DIRECTORY: ${{ inputs.disk_directory }}
+      LC_ALL: C
+    steps:
+      - name: Check host and inputs
+        shell: bash
+        run: |
+          [[ "$(uname -m)" == "aarch64" ]]
+          [[ "$BENCHMARK_SECONDS" =~ ^[1-9][0-9]{0,2}$ ]] &&
+            (( BENCHMARK_SECONDS >= 10 && BENCHMARK_SECONDS <= 120 )) ||
+            { echo "::error::seconds must be an integer between 10 and 120"; exit 1; }
+          [[ "$BENCHMARK_DISK_GIB" =~ ^[1-9][0-9]?$ ]] &&
+            (( BENCHMARK_DISK_GIB <= 32 )) ||
+            { echo "::error::disk_gib must be an integer between 1 and 32"; exit 1; }
+          output_dir=$(mktemp -d -- "$RUNNER_TEMP/arm-bench-report.XXXXXXXX")
+          echo "BENCHMARK_OUTPUT=$output_dir" >> "$GITHUB_ENV"
+
+      - name: Install benchmark tools if needed
+        shell: bash
+        run: |
+          packages=()
+          for package in fio sysbench sysstat python3; do
+            if ! dpkg-query -W -f='${Status}\n' "$package" 2>/dev/null | grep -qx 'install ok installed'; then
+              packages+=("$package")
+            fi
+          done
+          if (( ${#packages[@]} )); then
+            sudo -n apt-get update
+            sudo -n apt-get install -y --no-install-recommends "${packages[@]}"
+          fi
+
+      - name: Measure CPU, memory, and disk
+        shell: bash
+        run: |
+          disk_directory=${BENCHMARK_DISK_DIRECTORY:-$RUNNER_TEMP}
+          [[ "$disk_directory" == /* && -d "$disk_directory" && -w "$disk_directory" ]] ||
+            { echo "::error::disk_directory must be an existing writable absolute path"; exit 1; }
+
+          available=$(df -B1 --output=avail -- "$disk_directory" | tail -1)
+          required=$(( (BENCHMARK_DISK_GIB + 2) * 1024 * 1024 * 1024 ))
+          (( available >= required )) ||
+            { echo "::error::The target filesystem needs disk_gib plus 2 GiB free"; exit 1; }
+
+          scratch=$(mktemp -d -- "$disk_directory/arm-fio.XXXXXXXX")
+          monitors=()
+          cleanup() {
+            if (( ${#monitors[@]} )); then
+              kill "${monitors[@]}" 2>/dev/null || true
+              wait "${monitors[@]}" 2>/dev/null || true
+            fi
+            rm -rf -- "$scratch"
+          }
+          trap cleanup EXIT
+          trap 'exit 130' INT
+          trap 'exit 143' TERM
+
+          cpus=$(nproc)
+          {
+            date -u
+            uname -srmo
+            cat /etc/os-release
+            lscpu
+            echo "Available CPUs: $cpus"
+            free -h
+            findmnt --target "$scratch" -o TARGET,SOURCE,FSTYPE
+            lsblk -o NAME,TYPE,SIZE,ROTA,MODEL
+            df -h -- "$scratch"
+            [[ ! -r /sys/fs/cgroup/cpu.max ]] || cat /sys/fs/cgroup/cpu.max
+            /usr/bin/fio --version
+            sysbench --version
+          } > "$BENCHMARK_OUTPUT/host.txt"
+
+          iostat -dxm -t -y 2 > "$BENCHMARK_OUTPUT/iostat.txt" &
+          monitors+=("$!")
+          mpstat -P ALL 2 > "$BENCHMARK_OUTPUT/mpstat.txt" &
+          monitors+=("$!")
+
+          cpu() {
+            local name=$1 threads=$2
+            sysbench cpu --threads="$threads" --time="$BENCHMARK_SECONDS" --events=0 \
+              --cpu-max-prime=20000 run | tee "$BENCHMARK_OUTPUT/sysbench-$name.txt"
+          }
+          memory() {
+            local name=$1 operation=$2 threads=$3
+            sysbench memory --threads="$threads" --time="$BENCHMARK_SECONDS" --events=0 \
+              --memory-total-size=0 --memory-block-size=1M --memory-scope=local \
+              --memory-oper="$operation" run | tee "$BENCHMARK_OUTPUT/sysbench-$name.txt"
+          }
+          cpu cpu-single 1
+          cpu cpu-all "$cpus"
+          memory mem-read-single read 1
+          memory mem-write-single write 1
+          memory mem-read-all read "$cpus"
+          memory mem-write-all write "$cpus"
+
+          file="$scratch/benchmark.bin"
+          fio_base=(--filename="$file" --size="${BENCHMARK_DISK_GIB}G" --numjobs=1
+                    --group_reporting=1 --eta=never --output-format=json)
+
+          # Write the entire file first so reads do not measure unwritten extents.
+          /usr/bin/fio "${fio_base[@]}" --name=prepare --rw=write --bs=1m \
+            --ioengine=libaio --iodepth=16 --direct=1 --end_fsync=1 \
+            --output="$BENCHMARK_OUTPUT/prepare.json"
+
+          fio_test() {
+            local name=$1
+            shift
+            /usr/bin/fio "${fio_base[@]}" --name="$name" --allow_file_create=0 \
+              --time_based=1 --runtime="$BENCHMARK_SECONDS" --ramp_time=5 \
+              --percentile_list=50:95:99:99.9 --lat_percentiles=1 \
+              --output="$BENCHMARK_OUTPUT/fio-$name.json" "$@"
+          }
+          direct=(--direct=1 --ioengine=libaio)
+          fio_test seq-read "${direct[@]}" --rw=read --bs=1m --iodepth=16
+          fio_test seq-write "${direct[@]}" --rw=write --bs=1m --iodepth=16
+          for depth in 1 32; do
+            fio_test "rand-read-qd$depth" "${direct[@]}" --rw=randread --bs=4k --iodepth="$depth"
+            fio_test "rand-write-qd$depth" "${direct[@]}" --rw=randwrite --bs=4k --iodepth="$depth"
+          done
+          fio_test mixed-70r30w "${direct[@]}" --rw=randrw --rwmixread=70 --bs=4k --iodepth=32
+          fio_test fsync-write --ioengine=psync --direct=0 --rw=randwrite --bs=4k --iodepth=1 --fsync=1
+
+      - name: Summarize measurements
+        if: ${{ !cancelled() && env.BENCHMARK_OUTPUT != '' }}
+        shell: bash
+        run: |
+          python3 - <<'PY' | tee "$BENCHMARK_OUTPUT/summary.md" >> "$GITHUB_STEP_SUMMARY"
+          import json
+          import os
+          import re
+          from pathlib import Path
+
+          root = Path(os.environ["BENCHMARK_OUTPUT"])
+          print(f'## {os.environ["BENCHMARK_LABEL"]}')
+          print(f'\n{os.environ["BENCHMARK_SECONDS"]} s per test, '
+                f'{os.environ["BENCHMARK_DISK_GIB"]} GiB fio file. '
+                'Compare host.txt across reports to verify the VM and filesystem settings.\n')
+          print('| CPU and memory test | Score | Unit |')
+          print('|---|---:|---|')
+          for report in sorted(root.glob("sysbench-*.txt")):
+              raw = report.read_text()
+              cpu = re.search(r"events per second:\s+([\d.]+)", raw)
+              memory = re.search(r"\(([\d.]+) MiB/sec\)", raw)
+              if cpu:
+                  print(f'| {report.stem[9:]} | {cpu[1]} | events/s |')
+              elif memory:
+                  print(f'| {report.stem[9:]} | {memory[1]} | MiB/s |')
+
+          print('\nSysbench memory uses per-thread buffers. Its scores include CPU-cache effects '
+                'and should not be treated as DRAM bandwidth.\n')
+          print('| Disk test | Operation | IOPS | MiB/s | P50 ms | P95 ms | P99 ms | P99.9 ms |')
+          print('|---|---|---:|---:|---:|---:|---:|---:|')
+
+          def percentile(stats, target):
+              for value, nanoseconds in stats.get("percentile", {}).items():
+                  if float(value) == target:
+                      return f"{nanoseconds / 1e6:.3f}"
+              return "—"
+
+          errors = []
+          for report in sorted(root.glob("fio-*.json")):
+              try:
+                  jobs = json.loads(report.read_text())["jobs"]
+              except (ValueError, KeyError):
+                  errors.append(f"{report.name} has no readable fio results.")
+                  continue
+              for job in jobs:
+                  if job["error"]:
+                      errors.append(f'{job["jobname"]} returned fio error {job["error"]}.')
+                      continue
+                  for operation in ("read", "write", "sync"):
+                      stats = job.get(operation, {})
+                      if operation == "sync":
+                          if not stats.get("total_ios"):
+                              continue
+                          latency = stats.get("lat_ns", {})
+                          rate = "| — | —"
+                      else:
+                          if not stats.get("total_ios"):
+                              continue
+                          latency = stats.get("lat_ns", {})
+                          rate = f'| {stats["iops"]:.1f} | {stats["bw_bytes"] / 2**20:.2f}'
+                      values = " | ".join(percentile(latency, p) for p in (50, 95, 99, 99.9))
+                      print(f'| {job["jobname"]} | {operation} {rate} | {values} |')
+          for error in errors:
+              print(f'\n- {error}')
+          if errors:
+              raise SystemExit(1)
+          PY
+
+      - name: Upload benchmark reports
+        if: ${{ always() && env.BENCHMARK_OUTPUT != '' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: arm-benchmark-${{ matrix.label }}-${{ github.run_attempt }}
+          path: ${{ env.BENCHMARK_OUTPUT }}
+          if-no-files-found: warn
+          retention-days: 14
