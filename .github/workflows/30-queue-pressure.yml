@@ -20,6 +20,8 @@ on:
           - monkci-ubuntu-24.04-2
           - monkci-ubuntu-24.04-4
           - monkci-ubuntu-24.04-8
+          - monkci-ubuntu-24.04-arm-2
+          - monkci-ubuntu-24.04-arm-4
       count:
         description: Number of concurrent holding jobs
         default: 8
