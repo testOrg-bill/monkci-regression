@@ -17,6 +17,7 @@ on:
         options:
           - monkci-ubuntu-24.04-2
           - monkci-ubuntu-24.04-4
+          - monkci-ubuntu-24.04-arm-4
       salt:
         description: Cache-bust salt
         default: v1
