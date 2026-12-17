@@ -31,6 +31,11 @@ on:
           - monkci-ubuntu-24.04-8
           - monkci-ubuntu-24.04-16
           - monkci-ubuntu-24.04-32
+          - monkci-ubuntu-24.04-arm-2
+          - monkci-ubuntu-24.04-arm-4
+          - monkci-ubuntu-24.04-arm-8
+          - monkci-ubuntu-24.04-arm-16
+          - monkci-ubuntu-24.04-arm-32
       waves:
         description: Number of chaos waves (a clean wave is always appended)
         required: true
