@@ -1,0 +1,49 @@
+name: Monk CI - Cache Diagnostic
+
+on:
+  workflow_dispatch:
+
+jobs:
+  cache-test:
+    name: Cache Test - ${{ matrix.runner }}
+
+    strategy:
+      fail-fast: false
+      matrix:
+        runner:
+          - monkci-ubuntu-24.04-arm-4
+          - monkci-ubuntu-24.04-4
+          - ubuntu-latest
+
+    runs-on: ${{ matrix.runner }}
+
+    steps:
+      - name: Create cache payload
+        run: |
+          mkdir -p cache-test
+          echo "monkci-cache-validation" > cache-test/test.txt
+
+      - name: Save cache
+        uses: actions/cache/save@v4
+        with:
+          path: cache-test
+          key: diagnostic-${{ matrix.runner }}-${{ github.run_id }}-${{ github.run_attempt }}
+
+      - name: Remove local payload
+        run: |
+          rm cache-test/test.txt
+          rmdir cache-test
+
+      - name: Restore cache
+        uses: actions/cache/restore@v4
+        id: restore
+        with:
+          path: cache-test
+          key: diagnostic-${{ matrix.runner }}-${{ github.run_id }}-${{ github.run_attempt }}
+          fail-on-cache-miss: true
+
+      - name: Validate restored cache
+        run: |
+          test "${{ steps.restore.outputs.cache-hit }}" = "true"
+          test "$(cat cache-test/test.txt)" = "monkci-cache-validation"
+          echo "Cache validation passed"
