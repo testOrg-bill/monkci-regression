@@ -1,0 +1,48 @@
+name: Monk CI ARM64 - machine validation and benchmarks
+
+on:
+  workflow_dispatch:
+    inputs:
+      expected_specs:
+        description: 'JSON per vCPU size: {"2":{"memory_gib":0,"disk_gib":0},...}. Use actual minimum usable GiB; omit unknown sizes.'
+        type: string
+        required: false
+        default: '{}'
+
+permissions:
+  contents: read
+
+jobs:
+  benchmark:
+    name: ARM64 / ${{ matrix.cpu }} vCPU
+    runs-on: monkci-ubuntu-24.04-arm-${{ matrix.cpu }}
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      max-parallel: 5
+      matrix:
+        cpu: [2, 4, 8, 16, 32]
+    env:
+      EXPECTED_CPU: ${{ matrix.cpu }}
+      EXPECTED_SPECS: ${{ inputs.expected_specs }}
+      REPORT_DIR: ${{ github.workspace }}/benchmark-report
+
+    steps:
+      - name: Capture and validate machine
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$REPORT_DIR"
+          {
+            echo "Requested runner: monkci-ubuntu-24.04-arm-$EXPECTED_CPU"
+            echo "Runner architecture: $RUNNER_ARCH"
+            uname -a
+            cat /etc/os-release
+            lscpu
+            echo "Available CPU count: $(nproc)"
+            free -h
+            df -hT "$GITHUB_WORKSPACE"
+            lsblk -o NAME,SIZE,TYPE,FSTYPE,MOUNTPOINTS
+            echo "CPU cgroup limit (if available):"
+            cat /sys/fs/cgroup/cpu.max 2>/dev/null || true
+            echo "Memory cgroup limit (if available):"
