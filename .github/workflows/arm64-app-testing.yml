@@ -1,0 +1,48 @@
+name: Monk CI ARM64 - application integration
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  applications:
+    name: Applications / ARM64 ${{ matrix.cpu }} vCPU
+    runs-on: monkci-ubuntu-24.04-arm-${{ matrix.cpu }}
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      max-parallel: 5
+      matrix:
+        cpu: [2, 4, 8, 16, 32]
+
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: smoke
+          POSTGRES_PASSWORD: smoke-only
+          POSTGRES_DB: smoke
+        ports:
+          - 5432/tcp
+        options: >-
+          --health-cmd "pg_isready -U smoke -d smoke"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 15
+      redis:
+        image: redis:7
+        ports:
+          - 6379/tcp
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 15
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Verify ARM64 and requested CPU count
+        run: |
