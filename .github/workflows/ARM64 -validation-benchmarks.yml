@@ -1,10 +1,10 @@
-name: Monk CI ARM64 - machine validation and benchmarks
+name: Monk CI ARM64 - Machine Validation and Benchmarks
 
 on:
   workflow_dispatch:
     inputs:
       expected_specs:
-        description: 'JSON per vCPU size: {"2":{"memory_gib":0,"disk_gib":0},...}. Use actual minimum usable GiB; omit unknown sizes.'
+        description: 'Expected minimum RAM and disk capacity per runner size in JSON'
         type: string
         required: false
         default: '{}'
@@ -14,18 +14,21 @@ permissions:
 
 jobs:
   benchmark:
-    name: ARM64 / ${{ matrix.cpu }} vCPU
+    name: ARM64 - ${{ matrix.cpu }} vCPU
     runs-on: monkci-ubuntu-24.04-arm-${{ matrix.cpu }}
     timeout-minutes: 25
+
     strategy:
       fail-fast: false
       max-parallel: 5
       matrix:
         cpu: [2, 4, 8, 16, 32]
+
     env:
       EXPECTED_CPU: ${{ matrix.cpu }}
       EXPECTED_SPECS: ${{ inputs.expected_specs }}
       REPORT_DIR: ${{ github.workspace }}/benchmark-report
+      LC_ALL: C
 
     steps:
       - name: Capture and validate machine
@@ -33,16 +36,272 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p "$REPORT_DIR"
-          {
-            echo "Requested runner: monkci-ubuntu-24.04-arm-$EXPECTED_CPU"
-            echo "Runner architecture: $RUNNER_ARCH"
-            uname -a
-            cat /etc/os-release
-            lscpu
-            echo "Available CPU count: $(nproc)"
-            free -h
-            df -hT "$GITHUB_WORKSPACE"
-            lsblk -o NAME,SIZE,TYPE,FSTYPE,MOUNTPOINTS
-            echo "CPU cgroup limit (if available):"
-            cat /sys/fs/cgroup/cpu.max 2>/dev/null || true
-            echo "Memory cgroup limit (if available):"
+
+          echo "Requested runner: monkci-ubuntu-24.04-arm-$EXPECTED_CPU" | tee "$REPORT_DIR/machine.txt"
+          echo "Runner architecture: $RUNNER_ARCH" | tee -a "$REPORT_DIR/machine.txt"
+
+          uname -a | tee -a "$REPORT_DIR/machine.txt"
+          cat /etc/os-release | tee -a "$REPORT_DIR/machine.txt"
+          lscpu | tee -a "$REPORT_DIR/machine.txt"
+
+          echo "Available CPU count: $(nproc)" | tee -a "$REPORT_DIR/machine.txt"
+
+          free -h | tee -a "$REPORT_DIR/machine.txt"
+          df -hT "$GITHUB_WORKSPACE" | tee -a "$REPORT_DIR/machine.txt"
+          lsblk -o NAME,SIZE,TYPE,FSTYPE,MOUNTPOINTS | tee -a "$REPORT_DIR/machine.txt"
+
+          echo "CPU cgroup limit:" | tee -a "$REPORT_DIR/machine.txt"
+          cat /sys/fs/cgroup/cpu.max 2>/dev/null | tee -a "$REPORT_DIR/machine.txt" || true
+
+          echo "Memory cgroup limit:" | tee -a "$REPORT_DIR/machine.txt"
+          cat /sys/fs/cgroup/memory.max 2>/dev/null | tee -a "$REPORT_DIR/machine.txt" || true
+
+          echo "VM boot ID:" | tee -a "$REPORT_DIR/machine.txt"
+          cat /proc/sys/kernel/random/boot_id | tee -a "$REPORT_DIR/machine.txt"
+
+          test "$(uname -m)" = "aarch64"
+          test "$RUNNER_ARCH" = "ARM64"
+          test "$(nproc)" -eq "$EXPECTED_CPU"
+
+          source /etc/os-release
+
+          test "$ID" = "ubuntu"
+          test "$VERSION_ID" = "24.04"
+
+          echo "Architecture, CPU count and OS validation passed."
+
+      - name: Validate memory and disk capacity
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          python3 - <<'PY' | tee "$REPORT_DIR/specs.json"
+          import json
+          import os
+          import subprocess
+          from pathlib import Path
+
+          specs = json.loads(os.environ["EXPECTED_SPECS"])
+          expected = specs.get(os.environ["EXPECTED_CPU"], {})
+
+          mem_kib = int(next(
+              line.split()[1]
+              for line in Path("/proc/meminfo").read_text().splitlines()
+              if line.startswith("MemTotal:")
+          ))
+
+          disk = os.statvfs(os.environ["GITHUB_WORKSPACE"])
+
+          actual = {
+              "architecture": os.uname().machine,
+              "available_vcpu": int(subprocess.check_output(["nproc"])),
+              "memory_gib": round(mem_kib / 1024**2, 3),
+              "workspace_disk_gib": round(
+                  disk.f_blocks * disk.f_frsize / 1024**3, 3
+              ),
+              "workspace_disk_free_gib": round(
+                  disk.f_bavail * disk.f_frsize / 1024**3, 3
+              )
+          }
+
+          failures = []
+
+          for expected_key, actual_key in [
+              ("memory_gib", "memory_gib"),
+              ("disk_gib", "workspace_disk_gib")
+          ]:
+              if expected.get(expected_key, 0) > 0:
+                  if actual[actual_key] < expected[expected_key]:
+                      failures.append(f"{actual_key} below expected minimum")
+
+          actual["expected_minimum_gib"] = expected
+
+          if failures:
+              actual["validation"] = "FAILED"
+          elif all(expected.get(k, 0) > 0 for k in ("memory_gib", "disk_gib")):
+              actual["validation"] = "PASSED"
+          else:
+              actual["validation"] = "RAM/disk thresholds not fully configured"
+
+          print(json.dumps(actual, indent=2))
+
+          if failures:
+              raise SystemExit("; ".join(failures))
+          PY
+
+      - name: Install benchmarking tools
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          if ! command -v sysbench >/dev/null || [ ! -x /usr/bin/fio ]; then
+            sudo apt-get update -qq
+            sudo apt-get install -y sysbench fio
+          fi
+
+          sysbench --version | tee "$REPORT_DIR/tool-versions.txt"
+          /usr/bin/fio --version | tee -a "$REPORT_DIR/tool-versions.txt"
+
+      - name: Run CPU benchmarks
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          for run in 1 2 3; do
+
+            echo "Single-core CPU benchmark - Run $run"
+
+            sysbench cpu \
+              --threads=1 \
+              --time=10 \
+              --events=0 \
+              --cpu-max-prime=20000 \
+              run | tee "$REPORT_DIR/cpu-single-$run.txt"
+
+            echo "Multi-core CPU benchmark - Run $run"
+
+            sysbench cpu \
+              --threads="$EXPECTED_CPU" \
+              --time=10 \
+              --events=0 \
+              --cpu-max-prime=20000 \
+              run | tee "$REPORT_DIR/cpu-multi-$run.txt"
+
+          done
+
+      - name: Run memory benchmarks
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          for run in 1 2 3; do
+
+            echo "Memory benchmark - Run $run"
+
+            sysbench memory \
+              --threads=1 \
+              --time=10 \
+              --memory-block-size=1M \
+              --memory-total-size=100G \
+              --memory-oper=write \
+              run | tee "$REPORT_DIR/memory-$run.txt"
+
+          done
+
+      - name: Run disk benchmarks
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          TEST_FILE=$(mktemp "$GITHUB_WORKSPACE/.monkci-fio.XXXXXX")
+
+          trap 'rm -f "$TEST_FILE"' EXIT
+
+          for run in 1 2 3; do
+
+            echo "Sequential disk write benchmark - Run $run"
+
+            /usr/bin/fio \
+              --name=sequential-write \
+              --filename="$TEST_FILE" \
+              --size=512M \
+              --bs=1M \
+              --rw=write \
+              --direct=1 \
+              --ioengine=libaio \
+              --iodepth=16 \
+              --end_fsync=1 \
+              --output-format=json \
+              --output="$REPORT_DIR/disk-write-$run.json"
+
+            echo "Sequential disk read benchmark - Run $run"
+
+            /usr/bin/fio \
+              --name=sequential-read \
+              --filename="$TEST_FILE" \
+              --size=512M \
+              --bs=1M \
+              --rw=read \
+              --direct=1 \
+              --ioengine=libaio \
+              --iodepth=16 \
+              --output-format=json \
+              --output="$REPORT_DIR/disk-read-$run.json"
+
+          done
+
+      - name: Generate benchmark summary
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          python3 - <<'PY' | tee "$REPORT_DIR/benchmark-summary.json"
+          import json
+          import os
+          import re
+          import statistics
+          from pathlib import Path
+
+          report = Path(os.environ["REPORT_DIR"])
+
+          def sysbench_median(prefix, pattern):
+              values = []
+
+              for i in range(1, 4):
+                  text = (report / f"{prefix}-{i}.txt").read_text()
+                  values.append(float(re.search(pattern, text).group(1)))
+
+              return {
+                  "samples": values,
+                  "median": statistics.median(values)
+              }
+
+          def fio_median(prefix, operation):
+              values = []
+
+              for i in range(1, 4):
+                  data = json.loads(
+                      (report / f"{prefix}-{i}.json").read_text()
+                  )
+                  bandwidth = data["jobs"][0][operation]["bw_bytes"]
+                  values.append(round(bandwidth / 1024**2, 2))
+
+              return {
+                  "samples": values,
+                  "median": statistics.median(values)
+              }
+
+          results = {
+              "vcpu": int(os.environ["EXPECTED_CPU"]),
+              "cpu_single_events_per_sec": sysbench_median(
+                  "cpu-single", r"events per second:\s+([\d.]+)"
+              ),
+              "cpu_multi_events_per_sec": sysbench_median(
+                  "cpu-multi", r"events per second:\s+([\d.]+)"
+              ),
+              "memory_write_mib_per_sec": sysbench_median(
+                  "memory", r"\(([\d.]+) MiB/sec\)"
+              ),
+              "disk_write_mib_per_sec": fio_median(
+                  "disk-write", "write"
+              ),
+              "disk_read_mib_per_sec": fio_median(
+                  "disk-read", "read"
+              )
+          }
+
+          print(json.dumps(results, indent=2))
+          PY
+
+          echo "### Benchmark Results" >> "$GITHUB_STEP_SUMMARY"
+          cat "$REPORT_DIR/specs.json" >> "$GITHUB_STEP_SUMMARY"
+          cat "$REPORT_DIR/benchmark-summary.json" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload benchmark report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: monkci-arm64-${{ matrix.cpu }}vcpu-benchmark
+          path: benchmark-report/
+          if-no-files-found: warn
+          retention-days: 14
