@@ -46,3 +46,266 @@ jobs:
 
       - name: Verify ARM64 and requested CPU count
         run: |
+          set -euo pipefail
+          test "$(uname -m)" = aarch64
+          test "$RUNNER_ARCH" = ARM64
+          test "$(nproc)" -eq "${{ matrix.cpu }}"
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.24.x'
+          cache: false
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Prepare native build and database tools
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y build-essential file postgresql-client redis-tools
+          node --version
+          python --version
+          go version
+          java -version
+          gcc --version
+
+      - name: Node.js - compile and exercise native SQLite dependency
+        env:
+          npm_config_build_from_source: 'true'
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/node-smoke"
+          cd "$RUNNER_TEMP/node-smoke"
+          npm init -y
+          npm install --save-exact --foreground-scripts better-sqlite3@11.8.1
+          node <<'JS'
+          const assert = require('node:assert/strict');
+          const Database = require('better-sqlite3');
+          assert.equal(process.arch, 'arm64');
+          const db = new Database(':memory:');
+          assert.equal(db.prepare('SELECT 6 * 7 AS result').get().result, 42);
+          db.close();
+          console.log('Node native SQLite: PASS');
+          JS
+          file node_modules/better-sqlite3/build/Release/better_sqlite3.node | grep -i 'aarch64'
+
+      - name: Python - compile and exercise native JSON dependency
+        run: |
+          set -euo pipefail
+          python -m venv "$RUNNER_TEMP/python-smoke"
+          source "$RUNNER_TEMP/python-smoke/bin/activate"
+          python -m pip install --no-cache-dir --no-binary=ujson ujson==5.10.0
+          python <<'PY'
+          import platform, ujson
+          assert platform.machine() == "aarch64"
+          assert ujson.loads(ujson.dumps({"answer": 42})) == {"answer": 42}
+          print("Python native JSON: PASS")
+          PY
+          file "$(python -c 'import ujson; print(ujson.__file__)')" | grep -i aarch64
+
+      - name: Go - compile and exercise native CGO SQLite dependency
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/go-smoke"
+          cd "$RUNNER_TEMP/go-smoke"
+          go mod init example.com/arm-smoke
+          go get github.com/mattn/go-sqlite3@v1.14.24
+          cat > main.go <<'GO'
+          package main
+          import (
+            "database/sql"
+            "fmt"
+            "runtime"
+            _ "github.com/mattn/go-sqlite3"
+          )
+          func main() {
+            if runtime.GOARCH != "arm64" { panic("wrong architecture") }
+            db, err := sql.Open("sqlite3", ":memory:")
+            if err != nil { panic(err) }
+            defer db.Close()
+            var result int
+            if err := db.QueryRow("SELECT 6 * 7").Scan(&result); err != nil { panic(err) }
+            if result != 42 { panic("wrong SQL result") }
+            fmt.Println("Go native SQLite: PASS")
+          }
+          GO
+          CGO_ENABLED=1 GOARCH=arm64 go build -o go-smoke .
+          file go-smoke | grep -i aarch64
+          ./go-smoke
+
+      - name: Java - compile and exercise native JNI library
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/java-smoke"
+          cd "$RUNNER_TEMP/java-smoke"
+          cat > Smoke.java <<'JAVA'
+          public class Smoke {
+              static native int nativeAdd(int a, int b);
+              public static void main(String[] args) {
+                  String arch = System.getProperty("os.arch");
+                  if (!arch.equals("aarch64") && !arch.equals("arm64")) {
+                      throw new AssertionError("wrong JVM architecture: " + arch);
+                  }
+                  System.load(args[0]);
+                  if (nativeAdd(20, 22) != 42) {
+                      throw new AssertionError("native result mismatch");
+                  }
+                  System.out.println("Java JNI: PASS");
+              }
+          }
+          JAVA
+          javac -h . Smoke.java
+          cat > native.c <<'C'
+          #include "Smoke.h"
+          JNIEXPORT jint JNICALL Java_Smoke_nativeAdd(
+              JNIEnv *env, jclass cls, jint a, jint b) {
+              return a + b;
+          }
+          C
+          gcc -shared -fPIC -I"$JAVA_HOME/include" -I"$JAVA_HOME/include/linux" \
+            native.c -o libsmoke.so
+          file libsmoke.so | grep -i aarch64
+          java Smoke "$PWD/libsmoke.so"
+
+      - name: Build and run a native ARM64 Docker image
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/docker-smoke"
+          cd "$RUNNER_TEMP/docker-smoke"
+          cat > Dockerfile <<'DOCKER'
+          FROM alpine:3.20
+          RUN test "$(uname -m)" = aarch64
+          CMD ["uname", "-m"]
+          DOCKER
+          docker build --platform linux/arm64 -t monkci-arm-smoke .
+          test "$(docker image inspect monkci-arm-smoke --format '{{.Architecture}}')" = arm64
+          test "$(docker run --rm monkci-arm-smoke)" = aarch64
+
+      - name: Execute PostgreSQL and Redis queries
+        env:
+          PGHOST: 127.0.0.1
+          PGPORT: ${{ job.services.postgres.ports[5432] }}
+          PGUSER: smoke
+          PGPASSWORD: smoke-only
+          PGDATABASE: smoke
+          REDIS_PORT: ${{ job.services.redis.ports[6379] }}
+        run: |
+          set -euo pipefail
+          psql -v ON_ERROR_STOP=1 -c 'CREATE TABLE smoke_test (answer INTEGER NOT NULL);'
+          psql -v ON_ERROR_STOP=1 -c 'INSERT INTO smoke_test VALUES (42);'
+          test "$(psql -tA -v ON_ERROR_STOP=1 -c 'SELECT answer FROM smoke_test;')" = 42
+          test "$(redis-cli -h 127.0.0.1 -p "$REDIS_PORT" SET smoke:answer 42)" = OK
+          test "$(redis-cli -h 127.0.0.1 -p "$REDIS_PORT" GET smoke:answer)" = 42
+
+      - name: Create artifact and native cache payload
+        run: |
+          set -euo pipefail
+          mkdir -p arm-transfer .cache-test
+          head -c 65536 /dev/urandom > arm-transfer/payload.bin
+          cat /proc/sys/kernel/random/boot_id > arm-transfer/boot-id.txt
+          printf '%s\n' "$RUNNER_ARCH" > arm-transfer/architecture.txt
+          (cd arm-transfer && sha256sum payload.bin > payload.sha256)
+          cp arm-transfer/* .cache-test/
+          cp "$RUNNER_TEMP/go-smoke/go-smoke" .cache-test/
+          (cd .cache-test && sha256sum go-smoke > go-smoke.sha256)
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: arm-transfer-${{ matrix.cpu }}
+          path: arm-transfer/
+          if-no-files-found: error
+
+      - uses: actions/cache/save@v4
+        with:
+          path: .cache-test
+          key: monkci-native-${{ github.run_id }}-${{ github.run_attempt }}-${{ runner.os }}-${{ runner.arch }}-${{ matrix.cpu }}
+
+  x64-control:
+    name: x64 cache control / 2 vCPU key
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Generate distinct architecture payload
+        run: |
+          set -euo pipefail
+          test "$RUNNER_ARCH" = X64
+          mkdir -p .cache-test
+          printf '%s\n' "$RUNNER_ARCH" > .cache-test/architecture.txt
+      - uses: actions/cache/save@v4
+        with:
+          path: .cache-test
+          key: monkci-native-${{ github.run_id }}-${{ github.run_attempt }}-${{ runner.os }}-${{ runner.arch }}-2
+
+  verify-transfer:
+    name: Fresh VM artifact and cache / ARM64 ${{ matrix.cpu }} vCPU
+    needs: [applications, x64-control]
+    runs-on: monkci-ubuntu-24.04-arm-${{ matrix.cpu }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      max-parallel: 5
+      matrix:
+        cpu: [2, 4, 8, 16, 32]
+
+    steps:
+      - name: Verify fresh job prerequisites
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = aarch64
+          test "$RUNNER_ARCH" = ARM64
+          test "$(nproc)" -eq "${{ matrix.cpu }}"
+          test ! -e .cache-test
+          test ! -e arm-transfer
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: arm-transfer-${{ matrix.cpu }}
+          path: arm-transfer
+
+      - name: Verify artifact contents and different boot identity
+        run: |
+          set -euo pipefail
+          cd arm-transfer
+          sha256sum -c payload.sha256
+          test "$(cat architecture.txt)" = ARM64
+          test "$(cat boot-id.txt)" != "$(cat /proc/sys/kernel/random/boot_id)"
+
+      - name: Confirm x64 control cache exists (without restoring it)
+        if: matrix.cpu == 2
+        id: x64-control
+        uses: actions/cache/restore@v4
+        with:
+          path: .cache-test
+          key: monkci-native-${{ github.run_id }}-${{ github.run_attempt }}-${{ runner.os }}-X64-2
+          lookup-only: true
+          fail-on-cache-miss: true
+
+      - name: Restore only the matching native ARM64 cache
+        id: arm-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: .cache-test
+          key: monkci-native-${{ github.run_id }}-${{ github.run_attempt }}-${{ runner.os }}-${{ runner.arch }}-${{ matrix.cpu }}
+          fail-on-cache-miss: true
+
+      - name: Confirm exact cache hit and validate native cached payload
+        run: |
+          set -euo pipefail
+          test "${{ steps.arm-cache.outputs.cache-hit }}" = true
+          test "$(cat .cache-test/architecture.txt)" = ARM64
+          cmp arm-transfer/payload.bin .cache-test/payload.bin
+          cmp arm-transfer/boot-id.txt .cache-test/boot-id.txt
+          cd .cache-test
+          sha256sum -c payload.sha256
+          sha256sum -c go-smoke.sha256
+          file go-smoke | grep -i aarch64
+          ./go-smoke
+          echo "Artifact integrity, new boot identity and native ARM64 cache: PASS" >> "$GITHUB_STEP_SUMMARY"
