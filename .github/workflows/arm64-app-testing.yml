@@ -206,12 +206,18 @@ jobs:
           test "$(redis-cli -h 127.0.0.1 -p "$REDIS_PORT" GET smoke:answer)" = 42
 
       - name: Create artifact and native cache payload
+        id: prepare-cache
+        env:
+          EXPECTED_CPU: ${{ matrix.cpu }}
         run: |
           set -euo pipefail
           mkdir -p arm-transfer .cache-test
           head -c 65536 /dev/urandom > arm-transfer/payload.bin
           cat /proc/sys/kernel/random/boot_id > arm-transfer/boot-id.txt
           printf '%s\n' "$RUNNER_ARCH" > arm-transfer/architecture.txt
+          CACHE_KEY="monkci-native-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-$RUNNER_OS-$RUNNER_ARCH-$EXPECTED_CPU"
+          printf '%s\n' "$CACHE_KEY" > arm-transfer/cache-key.txt
+          echo "key=$CACHE_KEY" >> "$GITHUB_OUTPUT"
           (cd arm-transfer && sha256sum payload.bin > payload.sha256)
           cp arm-transfer/* .cache-test/
           cp "$RUNNER_TEMP/go-smoke/go-smoke" .cache-test/
@@ -222,27 +228,56 @@ jobs:
           name: arm-transfer-${{ matrix.cpu }}
           path: arm-transfer/
           if-no-files-found: error
+          overwrite: true
 
       - uses: actions/cache/save@v4
         with:
           path: .cache-test
-          key: monkci-native-${{ github.run_id }}-${{ github.run_attempt }}-${{ runner.os }}-${{ runner.arch }}-${{ matrix.cpu }}
+          key: ${{ steps.prepare-cache.outputs.key }}
 
   x64-control:
     name: x64 cache control / 2 vCPU key
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    outputs:
+      cache_key: ${{ steps.control-key.outputs.key }}
     steps:
       - name: Generate distinct architecture payload
+        id: control-key
         run: |
           set -euo pipefail
           test "$RUNNER_ARCH" = X64
           mkdir -p .cache-test
           printf '%s\n' "$RUNNER_ARCH" > .cache-test/architecture.txt
-      - uses: actions/cache/save@v4
+          echo "key=monkci-native-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-$RUNNER_OS-$RUNNER_ARCH-2" >> "$GITHUB_OUTPUT"
+
+      - name: Save x64 cache on GitHub-hosted runner
+        uses: actions/cache/save@v4
         with:
           path: .cache-test
-          key: monkci-native-${{ github.run_id }}-${{ github.run_attempt }}-${{ runner.os }}-${{ runner.arch }}-2
+          key: ${{ steps.control-key.outputs.key }}
+
+      - name: Remove local x64 marker
+        run: |
+          rm .cache-test/architecture.txt
+          rmdir .cache-test
+
+      - name: Verify exact x64 cache hit on GitHub-hosted runner
+        id: x64-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: .cache-test
+          key: ${{ steps.control-key.outputs.key }}
+          fail-on-cache-miss: true
+
+      - name: Validate restored x64 marker
+        env:
+          CACHE_HIT: ${{ steps.x64-cache.outputs.cache-hit }}
+        run: |
+          set -euo pipefail
+          test "$CACHE_HIT" = true
+          test "$(cat .cache-test/architecture.txt)" = X64
+          echo "GitHub-hosted x64 control cache: PASS" >> "$GITHUB_STEP_SUMMARY"
 
   verify-transfer:
     name: Fresh VM artifact and cache / ARM64 ${{ matrix.cpu }} vCPU
@@ -278,22 +313,44 @@ jobs:
           test "$(cat architecture.txt)" = ARM64
           test "$(cat boot-id.txt)" != "$(cat /proc/sys/kernel/random/boot_id)"
 
-      - name: Confirm x64 control cache exists (without restoring it)
+      - name: Read exact native ARM64 producer cache key
+        id: arm-key
+        env:
+          EXPECTED_CPU: ${{ matrix.cpu }}
+        run: |
+          set -euo pipefail
+          CACHE_KEY=$(cat arm-transfer/cache-key.txt)
+          [[ "$CACHE_KEY" == monkci-native-"$GITHUB_RUN_ID"-*-"$RUNNER_OS"-"$RUNNER_ARCH"-"$EXPECTED_CPU" ]]
+          echo "key=$CACHE_KEY" >> "$GITHUB_OUTPUT"
+
+      - name: Check x64 cache is not visible on Monk CI ARM64
         if: matrix.cpu == 2
-        id: x64-control
+        id: x64-lookup
         uses: actions/cache/restore@v4
         with:
           path: .cache-test
-          key: monkci-native-${{ github.run_id }}-${{ github.run_attempt }}-${{ runner.os }}-X64-2
+          key: ${{ needs.x64-control.outputs.cache_key }}
           lookup-only: true
-          fail-on-cache-miss: true
+          fail-on-cache-miss: false
+
+      - name: Assert no exact x64 hit on Monk CI ARM64
+        if: matrix.cpu == 2
+        env:
+          CACHE_HIT: ${{ steps.x64-lookup.outputs.cache-hit }}
+          CONTROL_KEY: ${{ needs.x64-control.outputs.cache_key }}
+        run: |
+          set -euo pipefail
+          test -n "$CONTROL_KEY"
+          test "$CACHE_HIT" != true
+          test ! -e .cache-test
+          echo "No exact GitHub-hosted x64 control hit on Monk CI ARM64 (expected)." >> "$GITHUB_STEP_SUMMARY"
 
       - name: Restore only the matching native ARM64 cache
         id: arm-cache
         uses: actions/cache/restore@v4
         with:
           path: .cache-test
-          key: monkci-native-${{ github.run_id }}-${{ github.run_attempt }}-${{ runner.os }}-${{ runner.arch }}-${{ matrix.cpu }}
+          key: ${{ steps.arm-key.outputs.key }}
           fail-on-cache-miss: true
 
       - name: Confirm exact cache hit and validate native cached payload
@@ -303,6 +360,7 @@ jobs:
           test "$(cat .cache-test/architecture.txt)" = ARM64
           cmp arm-transfer/payload.bin .cache-test/payload.bin
           cmp arm-transfer/boot-id.txt .cache-test/boot-id.txt
+          cmp arm-transfer/cache-key.txt .cache-test/cache-key.txt
           cd .cache-test
           sha256sum -c payload.sha256
           sha256sum -c go-smoke.sha256
